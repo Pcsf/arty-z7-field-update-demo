@@ -1,42 +1,295 @@
 #+TITLE: Arty Z7 Field-Update Demo
 #+OPTIONS: toc:2 num:nil
 
-A working *field-update mechanism* for the Digilent Arty Z7-20 (Zynq-7000): the
+A working field-update mechanism for the Digilent Arty Z7-20 (Zynq-7000). The
 board fetches a new boot image over TFTP, verifies it, writes it to a second
-QSPI slot, verifies what landed, reboots into it, and proves it healthy before
-committing. If anything goes wrong at any step — bad hash, truncated download,
-power cut mid-write, an image that boots and hangs — the board returns to a
-golden image that is never written in the field.
+region of its QSPI flash, verifies what landed, and boots it on command. The new
+image has to prove itself healthy before it is kept. If anything goes wrong
+(bad hash, truncated download, power cut during the write, an image that boots
+and hangs) the board returns to a golden image that is never written in the
+field.
 
-This is a *reference design*. It exists to be read and lifted from, so the
-reasoning behind every non-obvious decision lives in the code comments next to
-the code it explains.
+This is a reference design, meant to be read and lifted from.
 
 * What it demonstrates
 
-- A *golden + update* flash layout where the golden image is unreachable from
-  the field by construction, not by policy.
-- A *boot arbiter* overlaid onto the Zynq FSBL that chooses a slot from the
-  MultiBoot register and counts failed attempts.
-- A *nine-step update pipeline* that never gives up a working slot until the
-  replacement has been verified twice.
-- An *operator interface over UDP*, because the target deployment has Ethernet
-  and no serial console.
-- *Recovery that has been watched happening*, not merely reasoned about — see
-  [[file:doc/verified_behaviour.org][verified behaviour]].
+- A golden + update flash layout in which the golden image cannot be written by
+  the update code: the flash driver refuses every address below the update slot.
+- A boot arbiter, added to the Xilinx first-stage boot loader (FSBL) through its
+  hook functions, that picks the image to run and counts failed attempts.
+- An update pipeline that does not give up a working update until its
+  replacement has been verified in RAM, and does not mark the new one good until
+  it has been read back from flash and verified again.
+- An operator interface over UDP, for a deployment that has Ethernet and no
+  serial console.
+- Recovery paths that were exercised on hardware by fault injection. See
+  [[file:doc/verified_behaviour.org][verified behaviour]], which also lists what has not been run on hardware yet.
+
+* How the field update works
+
+** The parts
+
+#+begin_example
+   Development host                           Arty Z7-20
+ +--------------------------+             +-------------------------------+
+ | TFTP server, UDP 69      |             | Zynq-7000 processing system   |
+ |   /srv/tftp/update.sha   |  Ethernet   |   GEM0 Ethernet MAC + lwIP    |
+ |   /srv/tftp/update.bin   |<----------->|   updater application:        |
+ |                          |  one subnet |     control channel, UDP 6100 |
+ | host/release.sh publishes|             |     TFTP client               |
+ | host/ctrl.sh sends verbs |             |     SHA-256, flash writer     |
+ +--------------------------+             +-------+---------------+-------+
+                                                  | QSPI          | AXI
+                                          +-------v--------+  +---v---------+
+                                          | 16 MB flash    |  | FPGA fabric |
+                                          |  golden image  |  |  blinkctl   |
+                                          |  update slot   |  |  + LED LD0  |
+                                          |  boot state    |  +-------------+
+                                          +----------------+
+#+end_example
+
+A boot image is one file that holds everything the board runs: the first-stage
+boot loader, the FPGA bitstream and the application. The flash holds two of
+them. The golden image is programmed once over JTAG. The update slot is the
+only region the board itself may rewrite.
+
+Both images contain the same boot loader and the same application; they differ
+in the FPGA bitstream. That bitstream is the thing being updated in this demo:
+=blinkctl=, a small peripheral that blinks LED LD0. Version 1 changes the LED
+state once per second, version 2 four times per second, so the result of an
+update is visible on the board.
+
+** In plain terms
+
+1. With no update installed, the board powers up and runs the golden image.
+   Its application waits for commands on the network. Nothing happens on its
+   own.
+2. The operator publishes a new image on the TFTP server, together with a small
+   text file (the manifest) that states the image's SHA-256 digest, length and
+   version.
+3. The operator sends =UPDATE=. The board downloads the manifest, then the image
+   into RAM, and checks the digest. Up to here the flash has not been touched.
+4. The board marks the update slot as "not valid", erases it, writes the image,
+   reads it back from flash and checks the digest again. Only then does it mark
+   the slot "valid". A power cut anywhere in this step leaves the slot marked
+   "not valid", so the next boot runs golden and the update can be repeated.
+   =UPDATE= does not restart the board, but a slot marked "valid" is armed:
+   the next restart of any kind boots it.
+5. The operator sends =SWITCH= to restart into the update image now, or
+   =GOLDEN= to keep the board on golden.
+6. The update image is on probation. Every start is counted before the image
+   runs. The application starts a watchdog, checks that the new FPGA design is
+   alive for ten seconds, and only then clears the count. That is the commit.
+7. If the update image hangs before the commit, the watchdog restarts the
+   board. After three counted attempts the boot loader stops trying and runs
+   golden again.
+8. A power cycle always starts in the golden image's boot loader. That boot
+   loader redirects to the update again as long as the slot is valid and
+   attempts are left, so a committed update comes back after a power cycle.
+
+Golden is the safe state in every direction: it is what boots when the record
+is missing, when the slot is not valid, when the attempts run out, and when the
+operator sends =GOLDEN=.
+
+** One update, message by message
+
+#+begin_example
+ operator (host/ctrl.sh)        board, golden role               TFTP server
+      |                              |                                |
+      |--- UPDATE ------------------>|                                |
+      |<-- OK UPDATE started --------|                                |
+      |                              |--- read request update.sha --->|
+      |                              |<-- manifest -------------------|
+      |                              | fits the slot? older version?  |
+      |                              | slot already holds this image? |
+      |                              |--- read request update.bin --->|
+      |                              |<-- image, 512-byte blocks -----|
+      |                              | SHA-256 of RAM copy == manifest|
+      |                              | looks like a Zynq boot image   |
+      |                              | boot state: update_present = 0 |
+      |                              | erase slot, program slot       |
+      |                              | read back, SHA-256 == manifest |
+      |                              | boot state: update_present = 1 |
+      |<-- OK UPDATE installed ... --|                                |
+      |                              |                                |
+      |--- SWITCH ------------------>|                                |
+      |<-- OK SWITCH rebooting ... --|                                |
+      |                              | restart into the update slot   |
+      |                              | watchdog, 10 s health check,   |
+      |                              | commit                         |
+      |--- STATUS ------------------>|                                |
+      |<-- OK STATUS role=UPDATE ... |                                |
+#+end_example
+
+The whole =UPDATE= takes about a minute with the 4.3 MB image of this demo. The
+restart into the update slot takes about 15 seconds before the board answers
+again, most of it the ten-second health check.
+
+* Flash layout
+
+#+begin_example
+ QSPI flash, 16 MiB, 64 KiB erase sectors
+
+ 0x000000 +----------------------------------+
+          | GOLDEN boot image (golden.bin)   |  region: 7 MiB, 112 sectors
+          |   boot header                    |  image: 4,297,288 bytes
+          |   FSBL with the boot arbiter     |
+          |   bitstream: blinkctl v1         |  written over JTAG only
+          |   updater application            |  (make flash-boot);
+          |   ... unused ...                 |  the flash driver refuses it
+ 0x700000 +----------------------------------+
+          | UPDATE slot (update.bin)         |  0x8F0000 bytes = 8.94 MiB,
+          |   boot header                    |  143 sectors
+          |   FSBL with the boot arbiter     |
+          |   bitstream: blinkctl v2         |  the only region the updater
+          |   updater application            |  may erase or program
+          |   ... unused ...                 |
+ 0xFF0000 +----------------------------------+
+          | BOOT STATE record, 20 bytes      |  one 64 KiB sector
+          |   magic                          |
+          |   update_present                 |  written by the arbiter and
+          |   boot_attempts                  |  the updater, through its own
+          |   installed_version              |  accessor only
+          |   crc32                          |
+ 0xFFFFFF +----------------------------------+
+#+end_example
+
+| Region     | Range                 | Size     | Written by                                |
+|------------+-----------------------+----------+-------------------------------------------|
+| Golden     | =0x000000= - =0x6FFFFF= | 7 MiB    | JTAG only, never in the field             |
+| Update     | =0x700000= - =0xFEFFFF= | 8.94 MiB | the updater, through the guarded driver   |
+| Boot state | =0xFF0000= - =0xFFFFFF= | 64 KiB   | arbiter and updater, =boot_state_write()= |
+
+The write guard sits inside the flash driver (=sw/lib/qspi/=): program and erase
+refuse every address outside =[0x700000, 0xFF0000)= and take no override
+argument, so no caller can reach golden. The boot state sector is written
+through its own function, =boot_state_write()=, which takes no address.
+
+The Zynq BootROM selects an image by a 13-bit index in units of 32 KiB: golden
+is index 0, the update slot is index 224 (=0x700000 / 0x8000=).
+
+* Which image boots
+
+#+begin_example
+ power-on reset                         soft reset or watchdog reset
+ (image index cleared to 0)             (image index kept)
+        |                                        |
+        +-------------------+--------------------+
+                            v
+        BootROM loads the boot image header at index * 32 KiB.
+        If that header is invalid it searches upward for the next one.
+                            |
+                            v
+        FSBL runs the boot arbiter before it loads the bitstream
+                            |
+              +-------------+--------------+
+              | index == 224 ?             |
+          no  v                            v  yes
+     GOLDEN image is running          UPDATE image is running
+              |                            |
+     index != 0 ? (the BootROM        boot_attempts >= 3 ?
+     skipped a bad update header)       | yes         | no
+       yes: boot_attempts++             v             v
+              |                    redirect to    boot_attempts++
+              v                    golden         load bitstream v2,
+     update_present == 1 and                      start application
+     boot_attempts < 3 ?                               |
+       | yes          | no                             v
+       v              v                      application: arm the 15 s
+  redirect to    load bitstream v1,          watchdog, check the PL
+  update slot    start application:          heartbeat for 10 s, then
+                 serve the operator          boot_attempts = 0 (commit)
+#+end_example
+
+A redirect writes the target index to the MultiBoot register and issues a soft
+reset. The decision is taken from two things only: the image index the BootROM
+left in that register, and the boot state record in flash.
+
+* The operator interface
+
+Plain ASCII over UDP port 6100, one line per datagram. =host/ctrl.sh= is a
+convenience; anything that can send a datagram works.
+
+| Verb           | What it does                                                       | Accepted in role |
+|----------------+--------------------------------------------------------------------+------------------|
+| =STATUS=       | reports role, image index, boot state, running and installed version | both           |
+| =UPDATE=       | fetch, verify, write, verify, record. No restart; the next restart boots the update | golden |
+| =UPDATE FORCE= | the same, but accepts a version older than the installed one       | golden           |
+| =SWITCH=       | clear =boot_attempts= and restart into the update slot now         | golden           |
+| =GOLDEN=       | mark the installed update as failed and restart into golden; it stays installed | both |
+
+#+begin_src sh
+./host/ctrl.sh STATUS                  # default board address 192.168.1.10
+./host/ctrl.sh UPDATE FORCE            # FORCE is an operand of UPDATE
+./host/ctrl.sh STATUS 192.168.1.42     # board address as the last argument
+#+end_src
+
+=UPDATE FORCE= relaxes the version rule and nothing else. Digest, length, boot
+header and read-back checks always apply, and an image that is already in the
+slot is not written again. The version in the manifest is a statement by whoever
+published the image; the board cannot measure it before the image runs, which
+is why it is the one rule an operator may overrule.
+
+The same handlers are reachable from the serial console (115200 8N1) with the
+keys =s=, =u=, =w= and =g=. The key =r= restarts the board through image index
+0 without changing the record, so the arbiter decides as after a power cycle.
+=UPDATE FORCE= has no key. Full contract:
+[[file:doc/icd_control_channel.org][control channel]].
+
+* What is standard and what is custom
+
+| Mechanism                              | Standard or custom  | Notes                                                                                       |
+|----------------------------------------+---------------------+---------------------------------------------------------------------------------------------|
+| Boot from QSPI, boot image format      | standard (Xilinx)   | BootROM behaviour; the image is built by =bootgen= from a =.bif= file                       |
+| Image selection by MultiBoot register  | standard (Xilinx)   | the BootROM reads a 13-bit index; software writes it and soft-resets                        |
+| BootROM search for the next valid header | standard (Xilinx) | 32 KiB steps; this design relies on it only as a second line of defence                     |
+| FSBL and its hook functions            | standard (Xilinx)   | the hooks are the supported place for user code                                             |
+| Decision logic inside the hook         | custom              | the boot arbiter, =sw/arty_fsbl_hooks/=                                                     |
+| Boot state record and attempt counter  | custom              | 20 bytes with a CRC-32 in a dedicated flash sector                                          |
+| System watchdog                        | standard peripheral | how it is used (armed by the update application, 15 s, health check before commit) is custom |
+| TFTP                                   | standard protocol   | RFC 1350 read request, octet mode, 512-byte blocks; no option extensions                    |
+| TFTP client code                       | custom              | written for this project on the lwIP raw UDP interface                                      |
+| IP stack                               | standard            | lwIP as shipped with Vitis 2021.2, no operating system                                      |
+| Static IPv4 addresses, no DHCP         | custom choice       | compiled in; a standard network boot would use DHCP                                         |
+| SHA-256 and CRC-32                     | standard algorithms | implementations written for this project                                                    |
+| Manifest file (=update.sha=)           | custom              | four key/value lines; versioned format                                                      |
+| Control channel on UDP 6100            | custom              | five commands, no arguments from the network except =FORCE=                                 |
+| Golden + update layout, write guard    | custom              | the pattern is common practice; addresses and the guard are this design's                   |
+| Update policy                          | custom              | downgrade refusal, skip of an identical image, separate =UPDATE= and =SWITCH=               |
+
+The board does not network-boot. It always boots from flash, and the network is
+used only to deliver a new image into flash on command.
+[[file:doc/standards_and_netboot.org][Standards and network boot]] gives the sources behind this table and compares
+the design with a standard network boot, including whether one could run on
+this board. The short answer: not from the BootROM, which has no network boot
+mode, but yes as a second stage loaded from flash or SD card.
 
 * Hardware and tools
 
-| Item      | What                                                              |
-|-----------+-------------------------------------------------------------------|
-| Board     | Digilent Arty Z7-20 (XC7Z020), JP4 selects QSPI or JTAG boot      |
-| Flash     | 16 MB QSPI                                                        |
-| Link      | Ethernet, board and host on the same subnet                       |
-| Toolchain | Xilinx Vivado + Vitis 2021.2                                      |
-| Host      | a TFTP server serving ~/srv/tftp~, and GNU make — see [[file:host/README.org][host/README.org]] for exact packages |
+| Item      | What                                                                                   |
+|-----------+----------------------------------------------------------------------------------------|
+| Board     | Digilent Arty Z7-20 (XC7Z020). Jumper JP4 selects QSPI or JTAG boot                    |
+| PHY       | Realtek RTL8211E. See the note below for boards with the RTL8211F                      |
+| Flash     | 16 MB QSPI NOR, 3-byte addressing, 64 KiB sectors                                      |
+| Link      | Ethernet, board and host on the same subnet. The link is pinned to 100 Mbit/s          |
+| Console   | USB serial, 115200 8N1 (optional; the network interface is sufficient)                 |
+| Toolchain | Xilinx Vivado and Vitis 2021.2, with the =lwip211= library that ships with Vitis       |
+| Host      | GNU make, a C compiler for the host tests, a TFTP server. See [[file:host/README.org][host/README.org]]        |
+| Framework | =mk/=, a git submodule (makefile framework)                                            |
 
-All Vivado and Vitis targets must run where those tools are on ~PATH~. The
-makefiles warn if they are not.
+Things that are easy to miss:
+
+- All Vivado and Vitis targets must run where those tools are on =PATH=. The
+  Makefile prints a warning when =xvhdl= is not found.
+- =project.mk= expects =xsct= at =/tools/Xilinx/Vitis/2021.2/bin/xsct=. Change
+  =XSCT= there if your installation differs.
+- =make vitis-platform= needs an X display or =Xvfb=. =xsct= starts the Vitis
+  platform generator, which does not run without one, even in batch use.
+- The design was run on a board with the RTL8211E PHY. Digilent's reference
+  manual states that boards of PCB revision D.0 and later carry the RTL8211F
+  and that the stock Xilinx lwIP library needs a modification for it. That
+  variant has not been tried here.
+- The board addresses are compiled in. See "Configuring it for your bench".
 
 * Quick start
 
@@ -46,209 +299,147 @@ cd arty-z7-field-update-demo
 
 ./host/setup_tftp.sh                 # once, on the host
 
-make test                            # blinkctl testbench; exit status is the verdict
+make test                            # blinkctl testbench in the Vivado simulator; exit status is the verdict
+make manifest-test                   # host tests of the manifest parser, no tools needed
 make DESIGN=ps payload-bitstreams    # both payload versions, v1 and v2
 make DESIGN=ps xsa                   # hardware platform
-make DESIGN=ps vitis-platform        # BSP + FSBL, with the arbiter overlaid
-make DESIGN=ps vitis-apps            # the updater application
+make DESIGN=ps vitis-platform        # BSP + FSBL, with the arbiter added
+make DESIGN=ps vitis-apps            # the updater and the example applications
 make DESIGN=ps boot-image            # golden.bin and update.bin
 
 # JP4 to JTAG, then:
 make DESIGN=ps flash-boot            # writes GOLDEN only, at offset 0
 
 # JP4 back to QSPI, power-cycle, then from the host:
-./host/release.sh arty               # publish update.bin + its manifest
+./host/release.sh                    # publish update.bin and its manifest
 ./host/ctrl.sh STATUS
-./host/ctrl.sh UPDATE                # fetch, verify, flash, verify
-#                                    # add FORCE to accept an older version
+./host/ctrl.sh UPDATE                # fetch, verify, write, verify
 ./host/ctrl.sh SWITCH                # boot what was just installed
+./host/ctrl.sh GOLDEN                # and back
 #+end_src
 
-LED blink rate is the visible result: 1 Hz before the update, 4 Hz after.
+LED LD0 shows the result: one change of state per second on golden, four per
+second on the update. LD1 to LD3 stay off.
 
-The first ~make~ in a fresh clone scans the source tree and generates the
-per-directory makefile fragments it needs. They are build artefacts, not
-sources, so they are not committed — if you add a new source directory, run
-~make scan~ to pick it up.
+The first =make= of any target in a fresh clone scans the source tree and
+generates the per-directory makefile fragments it needs. They are build
+artefacts and are not committed. After adding a source directory, run
+=make scan=.
 
 * Targets and what they depend on
 
-Read this table before running anything. Each target consumes the output of the
-ones above it.
+The build targets form a chain, top to bottom; the two test targets stand
+alone.
 
-| Target               | Consumes                                                 | Produces                                   |
-|----------------------+----------------------------------------------------------+--------------------------------------------|
-| ~payload-bitstreams~ | ~rtl/~, ~vivado/arty/~ constraints                       | ~build/boot/blinkctl_v1.bit~ and ~_v2.bit~ |
-| ~xsa~                | the PS block design                                      | hardware platform handoff                  |
-| ~vitis-platform~     | the ~.xsa~, ~sw/arty_fsbl_hooks/~, ~sw/lib/~             | BSP and the *hooked FSBL* ~fsbl.elf~       |
-| ~vitis-apps~         | ~sw/arty_updater/~, ~sw/lib/~                            | ~updater.elf~                              |
-| ~boot-image~         | ~boot/arty/*.bif~ + the ELFs and both payload bitstreams | ~golden.bin~, ~update.bin~                 |
-| ~flash-boot~         | ~golden.bin~                                             | golden written to QSPI offset 0            |
-| ~sim~                | ~rtl/~, ~tb/~                                            | testbench transcript, TC-01..TC-10         |
-| ~manifest-test~      | ~test/manifest/~                                         | host-side parser tests, no board needed    |
+| Target               | Consumes                                                   | Produces                                         |
+|----------------------+------------------------------------------------------------+--------------------------------------------------|
+| =payload-bitstreams= | =rtl/=, =vivado/arty/=                                     | =build/boot/blinkctl_v1.bit= and =blinkctl_v2.bit= |
+| =xsa=                | the PS block design, =rtl/=                                | hardware platform for Vitis                      |
+| =vitis-platform=     | the =.xsa=, =sw/arty_fsbl_hooks/=, part of =sw/lib/=       | BSP and the FSBL with the arbiter (=fsbl.elf=)   |
+| =vitis-apps=         | =sw/arty_updater/=, =sw/lib/=, =examples/=                 | =updater.elf= and the example applications       |
+| =boot-image=         | =boot/arty/*.bif=, the ELFs, both payload bitstreams       | =golden.bin=, =update.bin=, and the MultiBoot example pair |
+| =flash-boot=         | =golden.bin=                                               | golden written to QSPI offset 0 over JTAG        |
+| =test=, =sim=        | =rtl/=, =tb/=                                              | testbench transcript: 12 checks, TC-01 to TC-11 with TC-05b |
+| =manifest-test=      | =test/manifest/=                                           | 26 host-side cases, no board needed              |
 
-Two things worth stating plainly, because they are the questions people ask:
+Three points that are not obvious from the table:
 
-1. *The demo does not build anything from ~examples/~.* Those are independent
-   applications. You can delete the whole directory and every target above still
-   works.
-2. *The two payload bitstreams are the same design built twice.* ~v1~ blinks at
-   1 Hz and reports ~VERSION 0x00010001~; ~v2~ blinks at 4 Hz and reports
-   ~0x00020001~. They differ only by generics — see ~project.mk~ § Payload
-   version — and ~payload-bitstreams~ builds both and stages them under the
-   names the ~.bif~ files expect. Running plain ~bitstream~ leaves ~boot-image~
+1. The two payload bitstreams are the same design built twice with different
+   generics (=G_VERSION= and =G_BLINK_DIV_RST= in =VIVADO_GENERICS=,
+   =project.mk=). =payload-bitstreams= builds both and stores them under the
+   names the =.bif= files expect. A plain =bitstream= leaves =boot-image=
    unable to find them.
-3. *~vitis-platform~ is where the boot arbiter enters the build.* It overlays
-   ~sw/arty_fsbl_hooks/~ onto the generated FSBL, so the same hooked FSBL ends
-   up inside both boot images. Changing anything in ~sw/lib/~ or
-   ~sw/arty_fsbl_hooks/~ means regenerating the platform.
+2. =vitis-platform= is where the boot arbiter enters the build. The same FSBL
+   ends up in both boot images. After a change in =sw/arty_fsbl_hooks/= or in
+   the libraries it uses (=bootstate=, =qspi=, =multiboot=), regenerate the
+   platform.
+3. The updater does not depend on anything in =examples/=. The build targets
+   do compile the examples (=VITIS_APPS= in =project.mk= lists them, and
+   =BOOT_IMAGES= lists the MultiBoot example pair, =VITIS_RUN_APP= names one);
+   remove them from those settings if you delete the directory.
+
+A second design, =DESIGN=bench=, builds =blinkctl= without the processing
+system, driven over JTAG-to-AXI, for a quick check of the peripheral alone
+(=make DESIGN=bench bitstream=).
 
 * Repository layout
 
-| Path                  | What it is                                                                                 | Needed to build the demo? |
-|-----------------------+--------------------------------------------------------------------------------------------+---------------------------|
-| ~rtl/~                | ~blinkctl~, the payload peripheral being updated                                           | yes                       |
-| ~tb/~                 | self-checking testbench for ~blinkctl~                                                     | no, but run it            |
-| ~sw/lib/~             | the reusable modules: qspi, sha256, tftp, multiboot, boot state, control channel, net pump | yes                       |
-| ~sw/arty_fsbl_hooks/~ | the boot arbiter, overlaid onto the FSBL                                                   | yes                       |
-| ~sw/arty_updater/~    | the field updater application                                                              | yes                       |
-| ~boot/arty/~          | ~.bif~ files describing each boot image                                                    | yes                       |
-| ~host/~               | host-side scripts: TFTP setup, release, operator control                                   | yes, to run it            |
-| ~test/manifest/~      | host-side tests for the manifest parser                                                    | no                        |
-| ~examples/~           | standalone apps, one per mechanism                                                         | *no*                      |
-| ~vivado/~             | board constraints                                                                          | yes                       |
-| ~mk/~                 | the shared makefile framework (git submodule)                                              | yes                       |
-
-* examples/ — one mechanism at a time
-
-Each application under ~examples/~ proves *one* mechanism on real hardware, in
-isolation, with nothing else in the way. They were how each piece of this design
-was established before the updater composed them, and they are the fastest way
-to get a single mechanism working in your own project.
-
-They consume ~sw/lib/~ the same way the demo does. *Nothing in the demo consumes
-them.*
-
-| Example       | Proves                                                               |
-|---------------+----------------------------------------------------------------------|
-| ~regs~        | the PS reaching a PL peripheral over ~M_AXI_GP0~                     |
-| ~lwip_echo~   | Ethernet up under lwIP with ~NO_SYS=1~                               |
-| ~tftp_client~ | fetching a file into DDR over TFTP                                   |
-| ~qspi~        | erase / program / read-back against the real part, with a guard      |
-| ~sha256~      | hashing a large buffer in chunks                                     |
-| ~multiboot~   | the MultiBoot redirect: arm the register, soft-reset, land elsewhere |
-| ~multiboot_b~ | the other half of that pair — the image you land *on*                |
-
-Build one with ~make DESIGN=ps vitis-apps~ and run it with
-~make DESIGN=ps vitis-run VITIS_RUN_APP=<name>~. The multiboot pair is the
-exception: it can only be observed from flash, so it ships as its own boot-image
-pair rather than a JTAG download.
-
-* The operator interface
-
-Four verbs over UDP port 6100, plain ASCII, so ~host/ctrl.sh~ is a convenience
-rather than a dependency — anything that can send a datagram works.
-
-| Verb | What it does | Accepted in role |
-|------+--------------+------------------|
-| ~STATUS~ | role, slot, ~update_present~, ~boot_attempts~, running and installed version | both |
-| ~UPDATE~ | fetch, verify, flash, verify, commit. Does NOT change what boots | golden |
-| ~UPDATE FORCE~ | the same pipeline, admitting an older version — see below | golden |
-| ~SWITCH~ | clear ~boot_attempts~ and reboot into the update slot | golden |
-| ~GOLDEN~ | condemn the installed update and reboot into golden | both |
-
-#+begin_src sh
-./host/ctrl.sh UPDATE FORCE            # operand, not a flag; before the board IP
-#+end_src
-
-** What FORCE does, and what it does not
-
-A bare ~UPDATE~ refuses a manifest whose version is strictly older than the one
-recorded as installed, and only when an update is actually recorded. ~FORCE~
-relaxes *that policy and nothing else*:
-
-- Hash, length, boot header and post-write read-back all still apply. There is
-  no argument anywhere in this interface that switches an integrity check off.
-- An image whose digest already matches the slot is still skipped as a no-op.
-  Re-installing identical bytes is not what forcing means, and it would spend a
-  flash-wear cycle to achieve nothing.
-- ~GOLDEN~ remains reachable in both roles, so a forced install is still
-  recoverable.
-
-The version is a *claim* the manifest makes, never a measurement — the payload's
-real ~VERSION~ register cannot be read until the image is flashed and booted. So
-this gate is a cheap policy check on an assertion, which is exactly why it is
-the one thing an operator may overrule.
-
-* The design in one page
-
-** Flash map
-
-| Region     | Address range          | Written by                          |
-|------------+------------------------+-------------------------------------|
-| Golden     | ~0x000000~             | JTAG only, never in the field       |
-| Update     | ~0x700000~..~0xFF0000~ | the updater, guarded                |
-| Boot state | ~0xFF0000~             | its own accessors, no address taken |
-
-The write guard inside the flash layer refuses every address below ~0x700000~
-and takes no force argument, so no bug in the updater can reach golden. A
-power-on reset clears the MultiBoot register, so a power cycle always returns to
-golden regardless of what the previous boot armed.
-
-** Roles
-
-One binary serves both roles. Which one it is running as is a runtime question,
-answered by the MultiBoot slot index — never by a build flag.
-
-- *GOLDEN* — the mission. Serves the control channel and performs updates.
-- *UPDATE* — proves itself. Arms a watchdog, checks the payload is alive, and
-  commits only then. Three failed attempts and the arbiter routes back to golden.
-
-** The update pipeline
-
-Fetch manifest, check the version, check whether the slot already holds this
-image, fetch the image, hash it, check it is a boot image, invalidate the slot,
-erase and program, read back and re-hash, commit. Full contract with the
-reasoning for the ordering: [[file:doc/icd_updater.org][the updater ICD]].
-
-The ordering is the safety property. Nothing gives up the installed update until
-the replacement has been hashed in DDR, and nothing marks the new image good
-until it has been read back out of flash and hashed again.
+| Path                  | What it is                                                                              |
+|-----------------------+-----------------------------------------------------------------------------------------|
+| =rtl/=                | =blinkctl=, the payload peripheral being updated (VHDL)                                 |
+| =tb/=                 | self-checking testbench for =blinkctl=                                                  |
+| =sw/lib/=             | reusable modules: qspi, sha256, tftp, multiboot, bootstate, ctrl, netpump               |
+| =sw/arty_fsbl_hooks/= | the boot arbiter, added to the FSBL                                                     |
+| =sw/arty_updater/=    | the field updater application                                                           |
+| =boot/arty/=          | =.bif= files describing each boot image                                                 |
+| =host/=               | host-side scripts: TFTP setup, release, operator control, console capture               |
+| =test/manifest/=      | host-side tests for the manifest parser and the boot-header check                       |
+| =examples/=           | standalone applications, one per mechanism. See [[file:examples/README.org][examples/README.org]]                     |
+| =vivado/=             | top levels, constraints, PS block design script, board files                            |
+| =doc/=                | interface documents and the test record                                                 |
+| =mk/=                 | the makefile framework (git submodule)                                                  |
 
 * Configuring it for your bench
 
-| What                | Where                                                      |
-|---------------------+------------------------------------------------------------|
-| Board IP            | ~BOARD_IP_*~ in ~sw/arty_updater/main.c~                   |
-| TFTP server IP      | ~TFTP_SRV_*~ in ~sw/arty_updater/main.c~                   |
-| Board IP, host side | ~BOARD_IP~ environment variable, or ~host/ctrl.sh~ default |
-| TFTP root           | ~host/setup_tftp.sh~                                       |
-| Payload version     | ~PAYLOAD_VERSION_*~ in ~project.mk~                        |
+| What                     | Where                                                       |
+|--------------------------+-------------------------------------------------------------|
+| Board IP                 | =BOARD_IP_*= in =sw/arty_updater/main.c= (default 192.168.1.10)  |
+| TFTP server IP           | =TFTP_SRV_*= in =sw/arty_updater/main.c= (default 192.168.1.215) |
+| Board IP, host side      | last argument of =host/ctrl.sh=                             |
+| TFTP root                | =TFTP_ROOT= in =host/setup_tftp.sh= and =host/release.sh=   |
+| Version register of each payload | =G_VERSION= in =VIVADO_GENERICS=, =project.mk=      |
+| Version written to the manifest | =PAYLOAD_VERSION_*= and =UPDATE_PAYLOAD= in =project.mk= |
+| Bitstream inside each boot image | =boot/arty/golden.bif= and =boot/arty/update.bif=   |
 
-The defaults are a private ~192.168.1.0/24~ bench. Change them before first use.
+The version appears in two places in =project.mk= and they are kept equal by
+hand: =G_VERSION= is what the running payload reports, =PAYLOAD_VERSION_*= is
+what =host/release.sh= writes into the manifest. =UPDATE_PAYLOAD= selects the
+manifest version only; the bitstream that ships in the update image is the one
+named in =update.bif=.
+
+The board's addresses are static and compiled in, with a /24 netmask and no
+DHCP. Changing them means rebuilding the updater and both boot images. The
+defaults are a private =192.168.1.0/24= bench; change them before first use.
 
 * Documentation
 
-| Document                                     | What it covers                          |
-|----------------------------------------------+-----------------------------------------|
-| [[file:host/README.org][host/README.org]]                     | host dependencies and the TFTP server   |
-| [[file:doc/icd_updater.org][icd_updater.org]]             | the update pipeline and manifest format |
-| [[file:doc/icd_boot_arbiter.org][icd_boot_arbiter.org]]   | the FSBL hook and the boot state record |
-| [[file:doc/icd_control_channel.org][icd_control_channel.org]] | the four operator verbs over UDP        |
-| [[file:doc/icd_blinkctl.org][icd_blinkctl.org]]           | the payload peripheral's register map   |
-| [[file:doc/verified_behaviour.org][verified_behaviour.org]]   | what was proven under fault injection   |
+| Document                                          | What it covers                                           |
+|---------------------------------------------------+----------------------------------------------------------|
+| [[file:doc/icd_updater.org][doc/icd_updater.org]]                 | the update pipeline, the manifest, the flash rules       |
+| [[file:doc/icd_boot_arbiter.org][doc/icd_boot_arbiter.org]]       | the FSBL hook, the boot state record, the watchdog       |
+| [[file:doc/icd_control_channel.org][doc/icd_control_channel.org]] | the operator commands over UDP                           |
+| [[file:doc/icd_blinkctl.org][doc/icd_blinkctl.org]]               | the payload peripheral's register map                    |
+| [[file:doc/standards_and_netboot.org][doc/standards_and_netboot.org]] | standard versus custom, comparison with network boot  |
+| [[file:doc/verified_behaviour.org][doc/verified_behaviour.org]]   | what was proven by fault injection, and what is pending  |
+| [[file:host/README.org][host/README.org]]                         | host dependencies, the TFTP server, the scripts          |
+| [[file:examples/README.org][examples/README.org]]                 | the standalone example applications                      |
+
+* Limits
+
+- The update is checked for integrity, not for authenticity. TFTP has no
+  authentication and the SHA-256 digest comes from the same server as the
+  image, so anyone who can serve files to the board can install an image. The
+  manifest format is versioned so that a signature can be added later.
+- The boot state record is one sector, rewritten by erase-then-program. A reset
+  between the two leaves it erased, which reads as "no update installed": the
+  board boots golden. Sending =UPDATE= again restores the record; if the slot
+  is intact, nothing is downloaded or written again.
+- Between the FSBL handing over and the update application arming the watchdog
+  nothing supervises the board. An update image that fails that early hangs
+  until it is power-cycled. Each power cycle counts one more attempt; after
+  the third counted attempt the board stays on golden.
 
 * Recovery
 
 JP4 to JTAG bypasses the boot chain entirely. No state in flash can prevent it.
-That is the unconditional recovery path and it is why this design is safe to
-experiment with.
+A power cycle with JP4 on QSPI always starts in the golden image's boot
+loader, which boots golden unless a valid update with attempts left is
+installed.
 
 * Licence
 
-Apache License 2.0 — see [[file:LICENSE][LICENSE]]. Lift what is useful; the
-patent grant is deliberate, since this is meant to end up in hardware.
+Apache License 2.0, see [[file:LICENSE][LICENSE]].
 
-Three ~platform.h~ files are Xilinx's and the ~vivado/board_files/~ definitions
-are Digilent's, redistributed under their own terms. [[file:NOTICE][NOTICE]]
-lists them. ~mk/~ is a submodule with its own licence.
+Three =platform.h= files are Xilinx's and the =vivado/board_files/= definitions
+are Digilent's, redistributed under their own terms. [[file:NOTICE][NOTICE]] lists them. =mk/=
+is a submodule with its own licence.

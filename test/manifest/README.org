@@ -6,13 +6,15 @@ the network, and every one of its failure modes is reachable from the wire.
 Running it on a board costs a workspace rebuild, a TFTP install and a jumper
 move. Running it here costs a second.
 
-Twenty cases, including the three that carry the safety argument:
+Twenty-six cases: twenty for the manifest parser and six for the boot-header
+check that step 4b of the pipeline applies to a downloaded image. Among the
+parser cases, three carry the safety argument:
 
 - the *old two-line format* is refused, and refused /by name/ rather than as a
   generic parse error, because host and board move together and a stale release
   script is the likeliest cause;
 - a *future format version* is refused rather than half-read;
-- an *unknown key* is refused rather than ignored — the property that stops a
+- an *unknown key* is refused rather than ignored - the property that stops a
   signed manifest (format 2) being consumed by a format-1 board with the
   signature silently skipped.
 
@@ -31,6 +33,7 @@ widening its linkage to make it testable would be the test wagging the design.
 ~stub/~ holds one-line replacements for the headers ~updater.c~ pulls in. They
 exist to make the file compile on a host, nothing more.
 
-*So this tests the parser, not the pipeline.* Anything touching flash, the
-network or the boot state is stubbed to a no-op here and is proven on the board
-instead. Do not add a case to this file that pretends otherwise.
+*So this tests the parser and the header check, not the pipeline.* Anything
+touching flash, the network or the boot state is stubbed to a no-op here and is
+proven on the board instead. Do not add a case to this file that pretends
+otherwise.

@@ -1,93 +1,165 @@
-#+TITLE: Boot arbiter — FSBL hook and boot state record
+#+TITLE: Boot arbiter: FSBL hook and boot state record
 #+OPTIONS: toc:2 num:nil
 
-* Boot Arbiter — ICD (Interface Control Document)
+* Boot arbiter interface control document
 
-*Module:* Hooked FSBL — boot-time arbitration between golden and update images on Arty Z7 (Case B)
-*Context:* Same FSBL binary is placed in both golden (QSPI 0x0) and update (QSPI 0x700000) BOOT.BIN images.
+*Module:* the boot arbiter, user code added to the Xilinx FSBL through its
+hook file. It decides at every boot whether the golden image or the update
+image runs.
 
-** Boot State Record (QSPI 0xFF0000)
+*Code:* =sw/arty_fsbl_hooks/fsbl_hooks.c=, with =sw/lib/bootstate/=,
+=sw/lib/multiboot/= and =sw/lib/qspi/=.
+
+*Context:* the same FSBL binary is part of both boot images, golden at QSPI
+offset =0x000000= and update at =0x700000=. The arbiter therefore runs in both
+and first has to find out which one it is in.
+
+Where this document and the code disagree, the code is authoritative.
+
+* Inputs and outputs
+
+#+begin_example
+                    +-------------------------------+
+ MultiBoot image    |                               |  redirect: write image
+ index (13 bits) -->|         boot arbiter          |-> index + soft reset
+                    |  FsblHookBeforeBitstreamDload |
+ boot state record  |                               |  or: return to the FSBL,
+ (flash 0xFF0000)-->|                               |-> which loads this image
+                    +---------------+---------------+
+                                    |
+                                    v
+                       boot_attempts++ written back
+                       console lines prefixed "ARB:"
+#+end_example
+
+The arbiter reads two things and nothing else: the image index the BootROM
+used, and the boot state record. It never reads a version and never touches
+the watchdog.
+
+* Boot state record (QSPI =0xFF0000=)
 
 #+begin_src c
 typedef struct {
     uint32_t magic;             /* 0xB007CAF2                              */
     uint32_t update_present;    /* 1 = update slot verified good           */
     uint32_t boot_attempts;     /* incremented on update boot, 0 on commit */
-    uint32_t installed_version; /* the manifest's CLAIM, stamped at commit */
-    uint32_t crc32;             /* CRC32 over every field above            */
+    uint32_t installed_version; /* the manifest's version, set at install  */
+    uint32_t crc32;             /* CRC-32 over the four fields above       */
 } boot_state_t;
 
 #define BOOT_ATTEMPTS_MAX  3
 #+end_src
 
-- Bad magic or bad CRC ⇒ treat as ~{update_present=0, boot_attempts=0}~ and rewrite (factory-fresh = golden by construction).
-- ~installed_version~ was added so the updater can
-  answer *is this worth installing* without booting anything. **The arbiter does
-  not read it and must not** — the arbiter picks a slot; which release is in it
-  is the updater's business.
-- It is a *declaration, not a measurement*. The payload's real ~VERSION~ is an
-  AXI register that cannot be read until the image is flashed and booted, so
-  nothing can check the manifest's claim at install time. Meaningless when
-  ~update_present~ is 0.
-- *The magic was bumped from ~0xB007CAFE~ to ~0xB007CAF2~* with that field. A
-  record in the older shape has a different layout, and letting it merely fail the
-  CRC would have been correct but indistinguishable from corruption. The reader
-  reports the two separately — ~previous record format~ versus ~absent or corrupt~ —
-  and both still default to ~{update_present=0, boot_attempts=0}~, so a firmware
-  upgrade degrades exactly like factory-fresh flash: boots golden, and one
-  ~UPDATE~ restores the record in the current format.
+| Field | Written by | Read by |
+|---+---+---|
+| =update_present= | updater: 0 before it touches the slot, 1 after read-back verification | arbiter, updater |
+| =boot_attempts= | arbiter (+1 per start of the update image, +1 in golden after a BootROM header search), updater (0 when it validates the slot), update application (0 on commit), =SWITCH= (0), =GOLDEN= (3) | arbiter, updater |
+| =installed_version= | updater, when it validates the slot | updater only |
 
-** Arbiter Logic (FsblHookBeforeBitstreamDload)
+- A record with a bad magic or a bad CRC is treated as =update_present = 0=,
+  =boot_attempts = 0=. Erased flash therefore means "boot golden".
+- =boot_state_read()= always returns a usable record and reports how it got
+  it: =ok=, =absent or corrupt - defaulted to golden=, =previous record
+  format=, or =flash access failed=.
+- =installed_version= is what the manifest stated, not a measurement, and it is
+  meaningless when =update_present= is 0. The arbiter does not read it: the
+  arbiter picks an image; which release is in it is the updater's business.
+- A record in the earlier layout (magic =0xB007CAFE=, without
+  =installed_version=) is reported as =previous record format= and handled
+  like a missing record. One =UPDATE= rewrites it in the current format.
 
-*Read the slot index, never the raw register.* ~DEVCFG_MULTIBOOT~ is only
-13 bits wide — bits [12:0] — and the bits above the field are *not* zero on a
-golden boot. Measured on hardware 2026-08-14 (the `multiboot` example): after a
-power-on reset and a normal boot from offset 0, the register reads
-~0x0000C000~. The slot index is correctly ~0~; bits 14 and 15 are set by the
-BootROM and are undocumented in the generated platform.
+* Which image am I?
 
-This ICD previously specified
+The BootROM selects the boot image by a 13-bit index in the
+=devcfg.MULTIBOOT_ADDR= register (=0xF800702C=), in units of 32 KiB.
 
-#+begin_src text
-    where = Xil_In32(DEVCFG_MULTIBOOT) ? UPDATE : GOLDEN     /* WRONG */
+| Image | Flash offset | Index |
+|---+---+---|
+| Golden | =0x000000= | 0 |
+| Update | =0x700000= | 224 (=0xE0=) |
+
+Two rules follow from behaviour seen on the board:
+
+*Mask the register.* Only bits [12:0] are the index. After a power-on reset
+and a normal boot from offset 0 the raw register read =0x0000C000= on this
+board (measured 2026-08-14): the index is 0, but the word is not. The Xilinx
+FSBL also masks it with =0x1FFF= wherever it uses it.
+=multiboot_slot_index()= returns the masked value.
+
+*Test for "update", not for "not golden".* The arbiter's test is
+
+#+begin_src c
+if (slot != UPDATE_SLOT_INDEX) { /* golden */ } else { /* update */ }
 #+end_src
 
-which is *true on a golden boot*, so the arbiter would have believed it was
-running the update image from its very first boot — incrementing
-~boot_attempts~ against the wrong slot and reaching ~BOOT_ATTEMPTS_MAX~ on a
-board with no update installed. The vendor FSBL never reads it raw either: it
-masks with ~PCAP_MBOOT_REG_REBOOT_OFFSET_MASK~ (~0x1FFF~) at all three of its
-use sites — ~image_mover.c:200~, ~main.c:1439~, ~main.c:1477~.
+When the header at the update slot is invalid, the BootROM searches upward in
+32 KiB steps for the next valid header. On this 16 MiB part the search was
+seen to run past the end of the device, where addresses repeat, and to stop on
+the golden header: the board then runs golden with a non-zero index (512 was
+observed). A test of the form "index != 0 means update" would misread that
+boot. With the test above, exactly one value means update and everything else
+is treated as golden.
 
-#+begin_src text
-FsblHookBeforeBitstreamDload():
-    st = read_boot_state()
-    where = multiboot_slot_index() ? UPDATE : GOLDEN
-    /* multiboot_slot_index() == Xil_In32(DEVCFG_MULTIBOOT) & 0x1FFF
-     * examples/multiboot/multiboot.[ch] — proven on hardware */
+* Arbiter logic
 
-    if (where == GOLDEN) {
-        if (st.update_present && st.boot_attempts < BOOT_ATTEMPTS_MAX) {
-            multiboot_to(0x700000)        /* redirect to update, soft reset */
-        }
-        /* else: fall through, boot golden (updater app runs) */
-    } else { /* UPDATE */
-        if (st.boot_attempts >= BOOT_ATTEMPTS_MAX) {
-            multiboot_to(0)               /* back to golden, never returns */
-        }
-        st.boot_attempts++
-        write_boot_state(st)
-        /* NO watchdog call here — the FSBL stops it before handoff.
-         * The update application arms it. See § The Watchdog Is Armed By
-         * The Application. */
-    }
-#+end_src
+#+begin_example
+ FsblHookBeforeBitstreamDload()
+   save the QSPI controller registers, switch the controller for I/O
+   st   = boot_state_read()
+   slot = multiboot_slot_index()
 
-** The Hook Site — verified against the 2021.2 FSBL in this workspace
+   slot != 224 :  GOLDEN image
+       slot != 0 :                     the BootROM skipped a bad update header
+           st.boot_attempts++, write   (if the write fails: stay golden)
+       st.update_present && st.boot_attempts < 3 :
+           multiboot_to(0x700000)      redirect, does not return
+       otherwise: restore the controller, return, FSBL loads golden
 
-~FsblHookBeforeBitstreamDload()~ is the right hook, but not for the reason the
-guide gave, and it carries two constraints that must shape the implementation.
-Call site: ~build/vitis_ws/ps_plat/zynq_fsbl/image_mover.c:431~.
+   slot == 224 :  UPDATE image
+       st.boot_attempts >= 3 :
+           multiboot_to(0)             back to golden, does not return
+       st.boot_attempts++, write       (a failed write is reported, not fatal)
+       restore the controller, return, FSBL loads the update
+#+end_example
+
+The same logic as a decision table:
+
+| Running image | =update_present= | =boot_attempts= | Action |
+|---+---+---+---|
+| golden, index 0 | 0 | any | boot golden |
+| golden, index 0 | 1 | below 3 | redirect to the update slot |
+| golden, index 0 | 1 | 3 or more | boot golden; the application reports the fallback |
+| golden, other index | any | any | count one attempt, then decide as above |
+| update | any | below 3 | count one attempt, boot the update |
+| update | any | 3 or more | redirect to golden |
+
+Points the listing does not show:
+
+- *The attempt is counted before the image runs.* An update image that never
+  reaches its application still uses up an attempt.
+- *A boot that arrived by BootROM search is counted in the golden branch.*
+  Without that count, a slot with a damaged header and =update_present = 1=
+  would be redirected to at every boot, fail, and come back, forever. If the
+  count cannot be written the arbiter does not redirect.
+- *The QSPI controller is put back as it was.* The FSBL reads the boot image
+  through the controller's linear (memory-mapped) mode; the flash driver uses
+  the I/O mode. The arbiter saves three controller registers on entry and
+  restores them on every path that returns, and before a redirect.
+- *A redirect that is refused does not stop the boot.* =multiboot_to()= can
+  refuse an offset that is not aligned to 32 KiB or does not fit 13 bits. Both
+  targets are compile-time constants, so this is not expected; if it happens
+  the arbiter prints a line and continues with the image it is in.
+
+* The hook
+
+The arbiter is the body of =FsblHookBeforeBitstreamDload()=, one of the four
+user hooks the Xilinx FSBL provides (UG821, "FSBL Hooks"). The other three
+hooks are left empty, except that =FsblHookFallback()= prints a line and
+halts. The statements below were checked against the FSBL that Vitis 2021.2
+generates for this project.
+
+*1. The hook runs only if the image contains a bitstream.* The call sits inside
+the partition loop of =image_mover.c=, guarded by =PLPartitionFlag=:
 
 #+begin_src c
     if (PLPartitionFlag) {
@@ -99,147 +171,139 @@ Call site: ~build/vitis_ws/ps_plat/zynq_fsbl/image_mover.c:431~.
     }
 #+end_src
 
-*1. It is conditional on the image containing a PL partition.* The hook sits
-*inside* the partition loop, guarded by ~PLPartitionFlag~ — it runs when a
-bitstream partition is about to be moved, not once at boot. Both golden and update
-images carry a bitstream (blinkctl v1 / v2), so the arbiter runs in both. But that
-is a property of the BIF, not of the boot flow: **an image built without a
-bitstream would never arbitrate at all.** Any future recovery image must keep a PL
-partition, or move the arbiter to ~FsblHookBeforeHandoff()~ (~main.c:753~), which
-is unconditional but runs after the PL is already configured.
+Both images of this demo carry a bitstream, so the arbiter runs in both. An
+image built without a bitstream would not arbitrate at all. Such an image
+would need the arbiter in =FsblHookBeforeHandoff()=, which is called
+unconditionally but after the PL is configured.
 
-*2. The hook must never return an error.* A non-~XST_SUCCESS~ return calls
-~FsblFallback()~, and ~FsblFallback()~ calls ~Update_MultiBootRegister()~, which
-*increments* ~MULTIBOOT_ADDR~ to hunt for the next image. That mutates the exact
-register the arbiter derives its slot from, from inside the arbiter's own error
-path. The contract is therefore:
+*2. The hook never returns an error.* A return value other than =XST_SUCCESS=
+makes the FSBL call its own fallback, which changes the MultiBoot register:
+the register the arbiter derives its decision from. The arbiter therefore
+either redirects (which does not return) or returns =XST_SUCCESS=. A failure it
+cannot handle, such as a QSPI error or an unreadable record, is treated as "no
+update" and the current image boots.
 
-#+begin_quote
-The arbiter either redirects (via `multiboot_to()`, which does not return) or
-#+end_quote
-#+begin_quote
-returns `XST_SUCCESS`. It never returns an error code. A failure it cannot
-#+end_quote
-#+begin_quote
-handle — unreadable state sector, QSPI error — is treated as
-#+end_quote
-#+begin_quote
-`{update_present=0, boot_attempts=0}` and booted as golden, which is the safe
-#+end_quote
-#+begin_quote
-terminal state anyway.
-#+end_quote
+*3. A redirect discards work already done.* Any partition the FSBL copied to
+DDR before the hook is lost in the soft reset. That costs time, nothing else.
 
-Cost of this hook site: a redirect discards any PS partition already moved to DDR
-earlier in the loop. That is wasted work, not a hazard — the soft reset discards
-DDR state regardless.
+* The watchdog is armed by the application
 
-** The Watchdog Is Armed By The Application, Not The Arbiter
-
-This ICD's pseudocode calls
-~arm_swdt_system_reset(timeout_s = 15)~ from inside the hook. **That cannot
-work.** The stock FSBL stops the watchdog unconditionally on its way to the
-application:
+The arbiter cannot arm the watchdog, because the FSBL stops it on the way out:
 
 #+begin_src c
-/* main.c:759 — after FsblHookBeforeHandoff(), before handoff */
+/* FSBL main.c, after FsblHookBeforeHandoff(), before the handoff */
 #ifdef XPAR_XWDTPS_0_BASEADDR
     XWdtPs_Stop(&Watchdog);
 #endif
 #+end_src
 
-Anything the arbiter arms is switched off a few hundred instructions later, so a
-hung update application would never be reset, ~boot_attempts~ would never climb,
-and the fallback path would silently not exist. Neither hook site escapes this —
-~FsblHookBeforeHandoff()~ at ~main.c:753~ runs immediately *before* the stop.
-
-Note this only became true when the watchdog was enabled in hardware: every FSBL
-watchdog site is ~#ifdef XPAR_XWDTPS_0_BASEADDR~, so before that the vendor FSBL
-compiled with watchdog support silently absent.
-
-*Corrected division of labour:*
+Anything armed in a hook would be switched off again before the application
+starts. The work is divided like this:
 
 | Actor | Responsibility |
 |---+---|
-| Arbiter (FSBL hook) | Decide the slot, increment ~boot_attempts~, write it. *Does not touch the watchdog.* |
-| Update application | Arm the watchdog as its *first* action in ~main()~, service it, and clear ~boot_attempts~ on commit. |
-| Golden application | Does not arm it. Golden is the safe state; a watchdog there would reset a board that is behaving correctly. |
+| Arbiter (FSBL hook) | Decide the image, count the attempt, write the record. Does not touch the watchdog |
+| Update application | Arm the watchdog as the first action in =main()=, service it, clear =boot_attempts= after the health check |
+| Golden application | Does not arm it. Golden is the safe state |
 
-This also matches what the guide says elsewhere — "the update *application* services
-the watchdog in its main loop". If the application services it, the application
-arms it.
+Watchdog settings (=sw/arty_updater/main.c=): system watchdog at =0xF8005000=,
+clock 108,333,336 Hz, prescaler 4096, timeout 15 s, reset output enabled.
 
-*The residual gap, stated rather than hidden:* between the FSBL's ~XWdtPs_Stop()~
-and the application's arm call, nothing is watching. An update image that crashes
-in early startup — before reaching its arm call — hangs without a reset. The
-mitigation is to arm first, before console, before any peripheral init, so the
-window is a few hundred instructions of known-good startup code. It cannot be
-closed entirely from the application side, and a board that will not survive its
-own C runtime startup is not a case the attempt counter was ever going to catch.
+#+begin_example
+ one start of the update image
 
-Reference settings from the FSBL's own configuration (~main.c:1155~): prescaler
-~XWDTPS_CCR_PSCALE_4096~, reset output enabled via
-~XWdtPs_EnableOutput(&Watchdog, XWDTPS_RESET_SIGNAL)~. Instance
-~XPAR_XWDTPS_0_BASEADDR~ = ~0xF8005000~, clock 108,333,336 Hz.
+ arbiter          FSBL                          update application
+ attempts++ --> load bitstream --> stop WDT, --> arm WDT --> health --> commit
+ (flash write)                     handoff       (15 s)      check      attempts
+                                                             (10 s)     = 0
+ |<-- FSBL's own watchdog, 100 s -->|<- gap ->|<------ watchdog running ------>
+#+end_example
 
-~fsbl.h:426~ defines ~RESET_REASON_SWDT~, so the arbiter can distinguish a
-watchdog-induced boot from a normal one and log it — useful evidence when an update hangs,
-though the attempt counter is what actually drives the decision.
+While the FSBL runs, its own watchdog is active (100 s, reset output enabled,
+started early in the FSBL's =main()=). A failure inside the FSBL, such as a
+bitstream that does not load, is handled by the FSBL's own fallback and
+watchdog, not by the arbiter; this document does not describe that path.
 
-** Update Application Commit
+*The gap that remains.* Between the FSBL stopping the watchdog and the
+application arming it, nothing supervises the board. An update image that
+fails in that interval hangs without a reset. Arming first, before console and
+peripheral set-up, keeps the interval short; it cannot be closed from the
+application side. A power cycle is needed. It starts in the golden image, whose
+arbiter redirects to the update again while attempts are left; each such start
+is counted, so after the third counted start the board stays on golden.
 
-After self-check (PL heartbeat moving + N seconds stable), the update app writes:
-#+begin_src text
-boot_attempts = 0    /* commit — healthy update is now the steady state */
-#+end_src
-A deliberate hang before this triggers the watchdog, increments attempts, and at MAX routes back to golden.
+* Commit by the update application
 
-** Safety Guarantees
+After the health check (PL heartbeat changing in each of ten one-second
+intervals) the update application writes =boot_attempts = 0=. From then on the
+arbiter redirects to the update at every boot. A hang before the commit ends
+in a watchdog reset; the register keeps its value through that reset, the
+update image starts again and the arbiter counts again. At three attempts it
+redirects to golden.
 
-- Golden image is physically unwritable by the updater (flash-write function asserts ~addr >= 0x700000 && addr < 0xFF0000~).
-- ~update_present~ is only set *after* read-back verify succeeds, so mid-flash power cut never activates a corrupted slot.
-- BootROM validates boot header before executing — second line of defense.
-- attempts is written once per boot to a dedicated 64 KB sector (~100 k endurance, decades at any sane rate).
-- A POR clears ~DEVCFG_MULTIBOOT~, so a power cycle always re-enters golden regardless of what the previous boot armed — golden is the default by construction, not by policy. Demonstrated on hardware with the ~PORB~ button (lands in golden) versus ~SRST~ (soft reset, preserves the register, lands in update).
+* Safety properties
 
-** Known limit: the state write is not atomic
+- The golden image cannot be written by the updater: the flash driver refuses
+  every address outside =[0x700000, 0xFF0000)=.
+- =update_present= is set only after the read-back verification, so a power
+  cut during a flash write never activates a damaged slot.
+- The BootROM validates the boot header before it runs an image. An update
+  slot whose header is damaged is skipped by the BootROM, and the arbiter
+  counts that as a failed attempt.
+- A power-on reset clears the MultiBoot register, so a power cycle always
+  enters the golden image first, and its arbiter decides from the record. This
+  was shown on the board with the power-on reset button (starts at index 0)
+  against the soft reset button (register kept, starts in the update).
 
-Observed on hardware 2026-08-14, during the first durability run.
+* Known limit: the state write is not atomic
 
-A committed update survived one power-on reset correctly — the arbiter read
-~update_present=1~, redirected, and the board came back at 4 Hz. A **second POR
-pressed roughly a second later wiped the record**: the next boot read
-~absent or corrupt~, defaulted to ~{update_present=0, boot_attempts=0}~, and
-booted golden at 1 Hz.
+=boot_state_write()= erases the sector and then programs it. Programming can
+only clear bits and the fields of this record move in both directions, so an
+erase is needed for every write. A reset between the erase and the program
+leaves the sector erased, which reads as "no update installed".
 
-Nothing was wrong. ~boot_state_write()~ is erase-then-program on a single
-sector, because programming only clears bits and this record's fields move in
-both directions. A reset between the erase and the program leaves the sector
-erased, which is exactly the state this design treats as "no update installed".
-It failed *safe*: golden booted, the board stayed reachable over TFTP, and
-re-running the updater restored it on the first attempt.
+This was observed on the board (2026-08-14). A committed update survived one
+power-on reset. A second reset about a second later, during one of the state
+writes, erased the record: the next boot defaulted to golden. The failure was
+safe: golden booted, the board stayed reachable, and running the update again
+restored it.
 
-*Each update boot performs two state writes* and both carry the window:
+Each start of the update image performs two state writes, and both have this
+window:
 
 | When | Writer | What |
 |---+---+---|
-| immediately after redirect | arbiter | ~boot_attempts++~ |
-| after the health check | update app | ~boot_attempts = 0~ (commit) |
+| right after the redirect | arbiter | =boot_attempts++= |
+| after the health check | update application | =boot_attempts = 0= (commit) |
 
-So the exposure per update boot is two short erase-program pairs, and the cost
-of losing one is a committed update reverting to golden — never a board that
-cannot boot.
+The cost of losing one is a committed update that reverts to golden, never a
+board that cannot boot. Two alternating state sectors with a sequence number
+would close the window; this design keeps one sector.
 
-*Mitigation, not implemented here and deliberately so:* two alternating state
-sectors with a sequence number, where the reader takes the newest valid record
-and a torn write leaves the previous one intact. That is the ping-pong scheme
-the endurance note in ~icd_updater.md~ already mentions as the production
-answer. This design keeps one sector, accepts the window, and now has hardware
-evidence for what the window actually costs rather than an argument about it.
+When running the demo, wait for the console line
+=UPD: running. Servicing watchdog, answering STATUS and GOLDEN.= before
+power-cycling again. That line means both writes are done.
 
-*For anyone running the demo:* wait for ~UPD: running. Servicing watchdog.~
-before power-cycling again. That line means both writes are done.
+* Console output
 
-** Provenance
+Every arbiter line starts with =ARB:=. The lines name the image, the record
+values and the decision, for example:
 
-The ~multiboot_to()~ / ~multiboot_slot_index()~ primitives this arbiter is built on are implemented and hardware-proven in ~examples/multiboot/~, including the SLCR unlock that gates the reset write, alignment and 13-bit range refusals, and the redirect itself. See *MultiBoot redirect (the `multiboot` example)* in the README.
+#+begin_src text
+ARB: golden (slot 0) present=1 attempts=0
+ARB: valid update - redirecting to 0x00700000
+ARB: update (slot 224) attempts=0
+ARB: attempts exhausted - falling back to golden
+ARB: arrived via BootROM search, not a redirect - the armed image at slot 224 did not load
+#+end_src
+
+=multiboot_to()= waits for the UART transmitter to go idle before the soft
+reset, so the line that explains a redirect is not lost with it.
+
+* Where the mechanism was first proven
+
+=multiboot_to()= and =multiboot_slot_index()= live in =sw/lib/multiboot/=. The
+=multiboot= and =multiboot_b= example applications exercise them alone on the
+board: the unlock of the system-level control registers that the reset write
+needs, the alignment and range refusals, and the redirect itself. See
+[[file:../examples/README.org][examples/README.org]].

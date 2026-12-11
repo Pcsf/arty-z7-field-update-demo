@@ -1,59 +1,94 @@
 #+TITLE: Verified behaviour under fault injection
 #+OPTIONS: toc:nil num:nil
 
-Every row below was executed on hardware and watched. This table is the reason
-to trust the design as a reference: the recovery paths are not arguments, they
-are things that were made to happen.
+Every row of the matrix below was executed on the board and watched. The
+recovery paths are therefore not arguments; they are things that were made to
+happen.
 
-Three of them found real defects. All three are fixed in this tree. Two of the
-fixes were observed working before being called fixed; the third (F11) is fixed
-but *not yet re-run on hardware*, and says so in its row.
+Three rows found defects and one found a gap. All four are fixed in this tree.
+Three of the fixes were seen working on the board. The fourth (row F11) is
+fixed in the code and has not been run on the board since; see "Pending on
+hardware".
+
+The row numbers F1 to F11 are the row identifiers of this table and nothing
+else. There is no row F10.
 
 * The matrix
 
-| #  | Fault                     | How it was injected                                  | Observed                                                                                 |
-|----+---------------------------+------------------------------------------------------+------------------------------------------------------------------------------------------|
-| F1 | Server down at boot       | TFTP server stopped, board power-cycled              | Boots normally. The network is never a boot dependency.                                  |
-| F2 | Link lost mid-download    | Ethernet cable pulled during the transfer            | Transfer times out, update aborts, flash untouched. The vulnerable window is *6 s*.       |
-| F3 | Corrupt image on server   | Bytes overwritten mid-file, manifest left alone      | Hash mismatch at step 4. Nothing written.                                                |
-| F4 | Truncated image           | Server file truncated, manifest left alone           | Received length is short of the manifest. Abort before hashing.                          |
-| F5 | Power cut mid-flash-write | Power pulled during erase, and again during program  | ~update_present=0~ ⇒ golden boots. Re-running the update succeeds. Cut twice, both halves. *Scope:* both cuts land while the slot is still incomplete; the rest of the step 5-8 window is F11. |
-| F6 | Corrupt slot at rest      | Valid manifest for an image with a smashed boot header | *Defect found.* The arbiter mistook golden for the update after a BootROM search. Role test corrected, and a boot-header check added at step 4b so a non-image costs a download rather than a slot. |
-| F7 | Update image hangs        | Update built to hang before committing               | Watchdog resets it three times, attempts reach the maximum, board falls back to golden — reachable and serving. *Defect found:* the arbiter could not report *why* it gave up. Fixed. |
-| F8 | Both slots bad            | —                                                    | *Unreachable by design.* The write guard makes golden unwritable in the field. The "golden still boots" half was demonstrated by F6. |
-| F9 | Wrong-version re-send     | A valid older image published as an update           | *Gap found.* The board reinstalled it silently. The manifest now carries a version: an identical image is skipped in ~3 s, an older one is refused, and ~UPDATE FORCE~ is the deliberate override. |
-| F11 | Reset storm during an update | Reset button pressed repeatedly, by hand, as fast as possible | *Defect found, and a regression.* The board reached a complete slot with ~update_present=0~ — the window F5 does not cover. ~SWITCH~ refused for having no update, ~UPDATE~ and ~UPDATE FORCE~ refused for already having it, and no verb could break the tie. The step-2c skip added when F9 was closed is what removed the recovery. 2c now requires the record to agree before it skips, and completes the commit when it does not. *Fix not yet re-run on hardware.* |
+| #   | Fault | How it was injected | Observed |
+|-----+-------+---------------------+----------|
+| F1  | Server down at boot | TFTP server stopped, board power-cycled | Boots normally. The network is never needed to boot. |
+| F2  | Link lost during the download | Ethernet cable pulled during the transfer | The transfer times out, the update aborts, flash untouched. The window in which this can happen is about 6 s. |
+| F3  | Corrupt image on the server | Bytes overwritten in the middle of the file, manifest left alone | Digest mismatch at step 4. Nothing written. |
+| F4  | Truncated image | Server file truncated, manifest left alone | The received length is shorter than the manifest's. Abort before hashing. |
+| F5  | Power cut during the flash write | Power pulled during the erase, and again during the programming | ~update_present=0~, so golden boots. Running the update again succeeds. Both cuts land while the slot is still incomplete; the rest of the window between steps 5 and 8 is row F11. |
+| F6  | Corrupt slot at rest | A valid manifest for an image with a destroyed boot header | *Defect found.* After the BootROM's header search the arbiter took golden for the update. The role test was corrected, and a boot-header check was added as step 4b so that a file that is not a boot image costs a download and not the installed update. |
+| F7  | Update image hangs | Update built to hang before it commits | The watchdog resets it three times, the attempt count reaches the maximum, the board returns to golden and answers on the network. *Defect found:* the console line that explains the fallback was lost. Fixed. |
+| F8  | Both images bad | not injected | *Not reachable by design.* The flash driver refuses to write the golden region in the field. That golden still boots with a bad update slot was shown by row F6. |
+| F9  | An older image sent again | A valid older image published as the update | *Gap found.* The board installed it without comment. The manifest now carries a version: an identical image is skipped in about 3 s, an older one is refused, and ~UPDATE FORCE~ is the deliberate override. |
+| F11 | Reset storm during an update | Reset button pressed repeatedly by hand, as fast as possible | *Defect found.* The board ended with a complete slot and ~update_present=0~, the part of the window row F5 does not cover. ~SWITCH~ refused because no update was recorded; ~UPDATE~ and ~UPDATE FORCE~ refused because the image was already there. No command led out. Step 2c now skips only when the record agrees with the slot, and completes the record when it does not. *The fix has not been run on the board.* |
 
-* The three defects, and what they were really about
+* The defects and what they were about
 
-*F6 — one rule written twice.* The arbiter decided its role by asking "am I not
-golden?", which is false after the BootROM searches the device and wraps. The
-fix was to ask "am I the update?" — exactly one slot value means update, and
-everything else means golden, which is the safe direction. The same rule existed
-in a second file and fixing only the first moved the bug rather than removing
-it.
+*Row F6: one rule written in two places.* The arbiter decided its role by
+asking "am I not golden?". That is the wrong question after the BootROM has
+searched the device for a header and stopped on golden with a non-zero image
+index. The fix asks "am I the update?": exactly one index value means update
+and everything else means golden, which is the safe direction. The same rule
+existed in a second file, and correcting only the first one moved the defect
+without removing it.
 
-*F7 — the board did the right thing and could not say so.* The fallback
-decision was correct; the console line explaining it was destroyed by the soft
-reset that carried out the decision. The fix waits for the UART transmitter to
-go fully idle — the FIFO *and* the shift register — before resetting.
+*Row F7: the board did the right thing and could not say so.* The fallback
+decision was correct. The console line that explained it was destroyed by the
+soft reset that carried the decision out. The fix waits until the UART
+transmitter is idle, FIFO and shift register both, before the reset.
 
-*F11 — a fix that took a recovery path with it.* Closing F9 added the step-2c
-skip, which returns "already installed" whenever the slot's digest matches the
-manifest. That is exactly the state an interrupted update leaves behind, so the
-skip removed the only route back for a board whose slot is complete and whose
-record is not. Nothing re-ran the earlier fault cases after F9 landed, so the
-loss stayed invisible until the reset storm found it.
+*Row F11: a fix that removed a recovery path.* Closing row F9 added the skip in
+step 2c, which answered "already installed" whenever the slot's digest matched
+the manifest. That is exactly the state an interrupted update leaves behind, so
+the skip removed the only way back for a board whose slot is complete and whose
+record is not. The earlier fault cases were not run again after that change, so
+the loss stayed unseen until the reset storm found it.
 
-The first two are worth reading as a pair: one is a logic defect that a test
-caught, and one is a reporting defect that only fault injection could have
-caught, because everything about the behaviour was already correct. The third is
-the one that argues for re-running a campaign after changing anything in it.
+Rows F6 and F7 are worth reading as a pair: one is a logic defect, the other a
+reporting defect that only fault injection could show, because the behaviour
+was already correct. Row F11 is the argument for running the whole matrix again
+after any change to it.
+
+* Pending on hardware
+
+These items are not proven on the board. Each needs the board connected: JTAG
+for item 2, Ethernet and the TFTP server for all of them.
+
+| # | What is pending | How to run it | Expected result |
+|---+-----------------+---------------+-----------------|
+| 1 | The step 2c repair of row F11 | Start ~UPDATE~ and press the reset button while the console shows step 7 (read back), so that the slot is complete and ~STATUS~ shows ~update_present=0~. Then send ~UPDATE~ again | ~OK UPDATE installed - send SWITCH to boot it~ without a download of the image; ~STATUS~ shows ~update_present=1~; ~SWITCH~ boots the update |
+| 2 | Images built with the current build framework revision | ~make boot-image~, ~make flash-boot~ with JP4 on JTAG, JP4 back to QSPI, power cycle. Then ~./host/release.sh~, ~./host/ctrl.sh STATUS~, ~UPDATE~, ~SWITCH~, ~STATUS~, ~GOLDEN~, and a power cycle | Golden boots and reports ~version=0x00010001~; after ~SWITCH~ the board reports ~role=UPDATE~ and ~version=0x00020001~; ~GOLDEN~ and the power cycle both end in the golden role |
+| 3 | The fault matrix on those images | Rows F2, F3, F5 and F7 as described above | As in the matrix |
+
+Item 2 exists because the matrix was run on images built in August 2026 with
+revision ~429bccb~ of the build framework in ~mk/~. The tree now pins revision
+~7f399b0~. What was checked for that change without the board:
+
+| Check | Result |
+|-------+--------|
+| Command lines ~make~ would run for 12 targets, old against new revision | Identical for the boot image, flash and software targets. The bitstream targets gain one empty parameter; the simulation targets differ in line layout only |
+| ~make test~ (simulation of ~blinkctl~), both revisions | 12 of 12 checks passed with each |
+| ~make manifest-test~ (host test) | 26 of 26 cases passed |
+| Both payload bitstreams, old against new revision | Byte-identical apart from the build time in the file header |
+| Timing after route, both revisions | v1: setup slack 1.551 ns, hold slack 0.051 ns. v2: 1.563 ns and 0.035 ns. The same with each |
+| Generated scripts for the platform, the applications and the boot images | Identical |
+| ~fsbl.elf~ and ~updater.elf~, old against new revision | Same code, data and zero-initialised sizes and the same set of symbols with the same sizes. The files are not byte-identical: the order of the objects inside the generated support library changes from build to build, and two builds made with the same revision differ just as much |
+| ~golden.bin~, ~update.bin~ | 4,297,288 bytes each with both revisions, the size of the images the matrix was run on |
+
+So the change of revision alters nothing in what is built, as far as it can be
+shown without the board. That the rebuilt images boot and update is item 2.
 
 * What is not covered here
 
-- The Zynq configuration-logic watchdog and ICAP-based partial reconfiguration.
-  Neither is reachable on this board with a PS-driven design.
-- Cryptographic authentication of the update. The manifest is integrity-checked,
-  not signed; anything that can reach the TFTP server can serve an image. The
-  manifest format is versioned so a signature can be added as a format bump.
+- The watchdog of the Zynq configuration logic, and partial reconfiguration
+  through ICAP. Neither is used by this design.
+- Cryptographic authentication of the update. The manifest is checked for
+  integrity, not signed: whoever can act as the TFTP server can serve an image.
+  The manifest format carries a number so that a signature can be added as a
+  new format.

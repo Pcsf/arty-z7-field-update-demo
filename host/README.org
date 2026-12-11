@@ -14,7 +14,11 @@ channel.
 | ~in.tftpd~  | ~tftp-hpa~   | the TFTP server itself, plus its ~tftpd.socket~/~tftpd.service~ units |
 | ~bash~ 4+   | ~bash~       | ~ctrl.sh~ talks UDP through ~/dev/udp~, a bash feature                |
 | ~systemctl~ | ~systemd~    | starting, enabling and tearing down the daemon                        |
-| coreutils   | ~coreutils~  | ~stat~, ~install~, ~mktemp~, ~sha256sum~, ~dd~, ~stdbuf~              |
+| coreutils   | ~coreutils~  | ~stat~, ~install~, ~mktemp~, ~sha256sum~, ~dd~, ~stdbuf~, ~timeout~   |
+| ~ip~, ~ss~  | ~iproute2~   | ~setup_tftp.sh~ finds the host address; ~teardown_tftp.sh~ checks the port |
+| ~ping~      | ~iputils~    | ~ctrl.sh~ waits for the board to come back after ~SWITCH~ and ~GOLDEN~ |
+| ~sudo~      | ~sudo~       | installing the server, writing to ~/srv/tftp~                         |
+| ~pgrep~, ~pkill~ | ~procps-ng~ | ~teardown_tftp.sh~ stops a server left running outside systemd     |
 | ~awk~       | ~gawk~       | timestamping the console capture                                      |
 | ~make~      | ~make~       | ~release.sh~ asks it for the payload version                          |
 
@@ -28,13 +32,14 @@ sudo pacman -S --needed tftp-hpa
 
 | Need      | Arch package | Why                                                          |
 |-----------+--------------+--------------------------------------------------------------|
-| ~ufw~     | ~ufw~        | if enabled, two rules are needed — the script prints both      |
+| ~ufw~     | ~ufw~        | if enabled, two rules are needed; the script prints both     |
 | ~tcpdump~ | ~tcpdump~    | proving the board's read request actually reaches this host  |
+| ~fuser~   | ~psmisc~     | checking that only one process reads the serial port         |
 
 * These scripts are Arch-specific
 
 ~setup_tftp.sh~ calls ~pacman~ and manages ~tftpd.socket~/~tftpd.service~ by
-those names. Nothing else in the repository cares what distribution you run —
+those names. Nothing else in the repository cares what distribution you run -
 only this directory does.
 
 On another distribution, install the equivalent server and point it at
@@ -48,17 +53,40 @@ On another distribution, install the equivalent server and point it at
 
 Everything the board needs from the server is ordinary read-only TFTP on
 UDP/69, serving ~/srv/tftp~. There is nothing special about ~hpa~'s
-implementation — it is simply the one these scripts automate.
+implementation - it is simply the one these scripts automate.
 
 * The scripts
 
 | Script               | What it does                                                                                 |
 |----------------------+----------------------------------------------------------------------------------------------|
 | ~setup_tftp.sh~      | installs and starts the server, creates ~/srv/tftp~, writes probe files, checks the firewall |
-| ~teardown_tftp.sh~   | stops and disables it; ~--purge~ also removes the served files                               |
+| ~teardown_tftp.sh~   | stops and disables it; ~--purge~ also removes the probe files, and ~/srv/tftp~ if it is then empty (published images are kept)                         |
 | ~release.sh~         | publishes ~update.bin~ and its manifest into ~/srv/tftp~                                     |
-| ~ctrl.sh~            | sends one control verb to the board and prints the reply                                     |
+| ~ctrl.sh~            | sends one control verb to the board and prints the replies; waits for the restart after ~SWITCH~ and ~GOLDEN~ |
 | ~capture-console.sh~ | logs the serial console, surviving the board re-enumerating its USB bridge                   |
+
+* Usage
+
+#+begin_src sh
+./host/setup_tftp.sh                       # board and host on the same LAN (default)
+BENCH_MODE=direct ./host/setup_tftp.sh     # board cabled straight to the host
+./host/release.sh                          # from the repository root, after make boot-image
+./host/ctrl.sh STATUS                      # board at the default 192.168.1.10
+./host/ctrl.sh UPDATE FORCE 192.168.1.42   # FORCE before the address, address last
+./host/ctrl.sh SWITCH --no-wait            # do not wait for the restart
+./host/capture-console.sh console.log
+./host/teardown_tftp.sh --purge
+#+end_src
+
+~setup_tftp.sh~ picks the serving interface from ~LAN_IF~ (default ~wlan0~) or,
+in direct mode, ~BENCH_IF~ (default ~enp196s0~); set them to your interface
+names. An explicit server address can be given as its first argument. In
+direct mode the host interface needs a static address in the board's subnet;
+the script mentions a network configuration file for that, which is not part
+of this repository, so configure the address with your own network manager.
+
+~release.sh~ publishes ~build/boot/update.bin~ and writes its manifest. It does
+not build anything. It uses ~sudo~ for the copy into ~/srv/tftp~ only.
 
 * Two things worth knowing before you debug a timeout
 
@@ -66,7 +94,7 @@ implementation — it is simply the one these scripts automate.
 ~nc~, which is not installed everywhere and failed with the board already booted
 and waiting. Bash's own ~/dev/udp~ is always there. It also reads replies with
 ~dd~ rather than ~read~: ~read~ takes one byte at a time, and on a *datagram*
-socket a short read consumes the whole datagram and discards the remainder — so
+socket a short read consumes the whole datagram and discards the remainder - so
 ~read~ returns the first character of the reply and then blocks forever waiting
 for a newline that was already thrown away.
 
@@ -79,7 +107,7 @@ fuser -v /dev/serial/by-id/usb-Digilent_*-if01-port0   # must show exactly one
 #+end_src
 
 ~capture-console.sh~ reopens in a loop by design, which means it outlives the
-shell that started it. Killing the visible ~cat~ is not enough — the loop
+shell that started it. Killing the visible ~cat~ is not enough - the loop
 respawns it. Kill the loop first.
 
 * Configuration
@@ -87,7 +115,9 @@ respawns it. Kill the loop first.
 | What                     | Where                                                     |
 |--------------------------+-----------------------------------------------------------|
 | TFTP root                | ~TFTP_ROOT~ in ~setup_tftp.sh~ and ~release.sh~           |
-| Board IP                 | ~BOARD_IP~ environment variable, else ~ctrl.sh~'s default |
+| Board IP, for ~ctrl.sh~  | its last argument, else the default 192.168.1.10          |
+| Board IP, firewall hint  | ~BOARD_IP~ environment variable of ~setup_tftp.sh~        |
+| Serving interface        | ~LAN_IF~, ~BENCH_IF~ and ~BENCH_MODE~ of ~setup_tftp.sh~  |
 | Board's own IP           | ~BOARD_IP_*~ in ~sw/arty_updater/main.c~                  |
 | Server IP the board uses | ~TFTP_SRV_*~ in ~sw/arty_updater/main.c~                  |
 

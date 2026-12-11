@@ -1,23 +1,26 @@
-#+TITLE: Standalone examples — one mechanism each
+#+TITLE: Standalone examples: one mechanism each
 #+OPTIONS: toc:nil num:nil
 
-*Nothing in the demo builds from this directory.* You can delete it and every
-target in the top-level README still works. It is here because these are the
-fastest way to get one mechanism working on your own board, with nothing else in
-the way to confuse the result.
+*The updater does not use anything in this directory.* It is here because these
+are the fastest way to get one mechanism working on your own board, with nothing
+else in the way to confuse the result.
 
-Each application consumes ~sw/lib/~ exactly as the demo does — in parallel with
-it, never as a stage of it.
+The build does compile these applications: ~VITIS_APPS~ in ~project.mk~ lists
+them, ~BOOT_IMAGES~ lists the MultiBoot pair and ~VITIS_RUN_APP~ names one. To
+delete the directory, remove them from those settings first.
+
+Where an application uses a library from ~sw/lib/~, it uses it exactly as the
+demo does: in parallel with it, never as a stage of it.
 
 | Example       | Proves                                                               |
 |---------------+----------------------------------------------------------------------|
 | ~regs~        | the PS reaching a PL peripheral over ~M_AXI_GP0~                     |
 | ~lwip_echo~   | Ethernet up under lwIP with ~NO_SYS=1~                               |
 | ~tftp_client~ | fetching a file into DDR over TFTP                                   |
-| ~qspi~        | erase / program / read-back against the real part, with a write guard |
+| ~qspi~        | erase / program / read-back against the real part, with a write guard. Uses the sector at ~0xFE0000~, the last one of the update slot |
 | ~sha256~      | hashing a large buffer in chunks                                     |
 | ~multiboot~   | arming the MultiBoot register, soft-resetting, landing elsewhere     |
-| ~multiboot_b~ | the other half of that pair — the image you land /on/                |
+| ~multiboot_b~ | the other half of that pair: the image you land /on/                |
 
 * Running one
 
