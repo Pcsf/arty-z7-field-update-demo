@@ -687,9 +687,7 @@ main(void)
 		 * stop; in the update role the watchdog will reset us and the attempt
 		 * counter will eventually fall back to golden. */
 		xil_printf("UPD: QSPI init failed (%s)\r\n", qspi_result_str(qr));
-		for (;;) {
-			wdt_kick();
-		}
+		for (;;) { }
 	}
 
 	if (is_golden) {

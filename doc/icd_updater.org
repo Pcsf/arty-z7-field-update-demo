@@ -304,7 +304,7 @@ supported, unknown key, duplicate key, malformed value, a required key missing.
 | Flash controller error | any result other than =QSPI_OK= | Abort at that step and print the specific result |
 | Update image boots and hangs | watchdog in the update role | The arbiter counts each attempt; at 3 it returns to golden. See [[file:icd_boot_arbiter.org][icd_boot_arbiter.org]] |
 | Boot state record missing or corrupt | bad magic or CRC | Treated as "no update, zero attempts". Erased flash therefore boots golden |
-| QSPI controller does not initialise | at application start | The application prints the reason and stops. It keeps servicing the watchdog in that loop, so in the update role the board stays there until it is reset or power-cycled |
+| QSPI controller does not initialise | at application start | The application prints the reason and stops. In the update role the watchdog then resets the board; the arbiter counts each attempt and at 3 returns to golden. In the golden role no watchdog runs, so the board stays there until it is reset or power-cycled |
 
 Unconditional recovery: JP4 to JTAG. It bypasses the boot chain and no state in
 flash can prevent it.

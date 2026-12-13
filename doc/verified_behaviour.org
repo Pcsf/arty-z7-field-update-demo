@@ -58,13 +58,14 @@ after any change to it.
 * Pending on hardware
 
 These items are not proven on the board. Each needs the board connected: JTAG
-for item 2, Ethernet and the TFTP server for all of them.
+for items 2 and 4, Ethernet and the TFTP server for all of them.
 
 | # | What is pending | How to run it | Expected result |
 |---+-----------------+---------------+-----------------|
 | 1 | The step 2c repair of row F11 | Start ~UPDATE~ and press the reset button while the console shows step 7 (read back), so that the slot is complete and ~STATUS~ shows ~update_present=0~. Then send ~UPDATE~ again | ~OK UPDATE installed - send SWITCH to boot it~ without a download of the image; ~STATUS~ shows ~update_present=1~; ~SWITCH~ boots the update |
 | 2 | Images built with the current build framework revision | ~make boot-image~, ~make flash-boot~ with JP4 on JTAG, JP4 back to QSPI, power cycle. Then ~./host/release.sh~, ~./host/ctrl.sh STATUS~, ~UPDATE~, ~SWITCH~, ~STATUS~, ~GOLDEN~, and a power cycle | Golden boots and reports ~version=0x00010001~; after ~SWITCH~ the board reports ~role=UPDATE~ and ~version=0x00020001~; ~GOLDEN~ and the power cycle both end in the golden role |
 | 3 | The fault matrix on those images | Rows F2, F3, F5 and F7 as described above | As in the matrix |
+| 4 | Flash controller does not initialise in the update role | The build has no option that forces this failure; it needs one, or a debugger that makes ~qspi_flash_init()~ return an error after ~SWITCH~ | The console shows ~UPD: QSPI init failed~, the watchdog resets the board, and after 3 attempts ~STATUS~ reports the golden role |
 
 Item 2 exists because the matrix was run on images built in August 2026 with
 revision ~429bccb~ of the build framework in ~mk/~. The tree now pins revision
